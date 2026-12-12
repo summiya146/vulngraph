@@ -1,0 +1,1 @@
+"""VulnGraph backend application package."""

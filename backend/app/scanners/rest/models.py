@@ -8,7 +8,15 @@ import unicodedata
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 from app.domain.finding import Confidence
 
@@ -38,11 +46,102 @@ class RestParameterLocation(StrEnum):
     JSON = "json"
 
 
+class RateLimitHeaderName(StrEnum):
+    """Allow-listed rate-limit response header names; raw names are not stored."""
+
+    RETRY_AFTER = "retry-after"
+    RATE_LIMIT = "ratelimit"
+    RATE_LIMIT_LIMIT = "ratelimit-limit"
+    RATE_LIMIT_REMAINING = "ratelimit-remaining"
+    RATE_LIMIT_RESET = "ratelimit-reset"
+    X_RATE_LIMIT_LIMIT = "x-ratelimit-limit"
+    X_RATE_LIMIT_REMAINING = "x-ratelimit-remaining"
+    X_RATE_LIMIT_RESET = "x-ratelimit-reset"
+    X_RATE_LIMIT_OTHER = "x-ratelimit-other"
+
+
+class RateLimitHeaderState(StrEnum):
+    """Interpretation state for a sanitized rate-limit header observation."""
+
+    PRESENT = "present"
+    VALID = "valid"
+    MALFORMED = "malformed"
+    DUPLICATE = "duplicate"
+    AMBIGUOUS = "ambiguous"
+
+
+class ExpectedRateLimitPolicy(BaseModel):
+    """Explicit assessment expectation for one operation; there are no defaults."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    max_requests: StrictInt = Field(gt=0)
+    window_seconds: StrictInt = Field(gt=0)
+
+
+class RateLimitHeaderObservation(BaseModel):
+    """Sanitized header interpretation without retaining the raw header value."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: RateLimitHeaderName
+    state: RateLimitHeaderState
+    numeric_value: StrictInt | None = Field(default=None, ge=0)
+    window_seconds: StrictInt | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def validate_parsed_values(self) -> RateLimitHeaderObservation:
+        if self.state is RateLimitHeaderState.VALID and self.numeric_value is None:
+            raise ValueError("valid header observations require a parsed numeric value")
+        if self.state is not RateLimitHeaderState.VALID and (
+            self.numeric_value is not None or self.window_seconds is not None
+        ):
+            raise ValueError("uninterpreted headers must not retain parsed values")
+        return self
+
+
+class RestResponseObservation(BaseModel):
+    """Bounded response metadata for checks; bodies and raw headers are excluded."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    operation_id: str = Field(min_length=1, max_length=128)
+    status_code: StrictInt = Field(ge=100, le=599)
+    rate_limit_headers: tuple[RateLimitHeaderObservation, ...] = Field(default=())
+
+    @field_validator("operation_id")
+    @classmethod
+    def validate_operation_id(cls, value: str) -> str:
+        if not _IDENTIFIER.fullmatch(value):
+            raise ValueError("operation_id must be a stable identifier")
+        return value
+
+    @model_validator(mode="after")
+    def reject_duplicate_header_samples(self) -> RestResponseObservation:
+        names = [header.name for header in self.rate_limit_headers]
+        if len(names) != len(set(names)):
+            raise ValueError("rate-limit header names must have one sanitized sample each")
+        return self
+
+
+class RateLimitPolicyComparison(BaseModel):
+    """Safe numeric comparison evidence; it never stores a raw header value."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    header_name: RateLimitHeaderName
+    expected_max_requests: StrictInt = Field(gt=0)
+    expected_window_seconds: StrictInt = Field(gt=0)
+    advertised_max_requests: StrictInt = Field(gt=0)
+    advertised_window_seconds: StrictInt = Field(gt=0)
+
+
 class RestParameter(BaseModel):
     """Describe one known parameter and its benign baseline value.
 
-    Values are inventory inputs only in REST-1. Checks do not send them yet.
-    Sensitive baseline values must not be copied into observations or Findings.
+    Safe baseline values may be used for the single ordinary GET/HEAD
+    observation. Sensitive baseline values must not be copied into observations
+    or Findings.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
@@ -95,6 +194,7 @@ class RestOperation(BaseModel):
     )
     method: str = Field(min_length=1, max_length=16)
     parameters: tuple[RestParameter, ...] = Field(default=())
+    expected_rate_limit: ExpectedRateLimitPolicy | None = None
     probe_approved: StrictBool
     read_only: StrictBool
 
@@ -181,6 +281,7 @@ class RestEvidence(BaseModel):
     response_status: int | None = Field(default=None, ge=100, le=599)
     baseline_status: int | None = Field(default=None, ge=100, le=599)
     probe_count: int | None = Field(default=None, ge=0)
+    rate_limit_policy_comparison: RateLimitPolicyComparison | None = None
 
     @field_validator("signal_codes")
     @classmethod

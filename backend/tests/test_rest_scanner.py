@@ -59,6 +59,7 @@ def make_operation(
     probe_approved: bool = True,
     read_only: bool = True,
     parameters: tuple[RestParameter, ...] | None = None,
+    expected_rate_limit: dict[str, int] | None = None,
 ) -> RestOperation:
     if parameters is None:
         parameters = (
@@ -78,6 +79,7 @@ def make_operation(
         path_template=path_template,
         method=method,
         parameters=parameters,
+        expected_rate_limit=expected_rate_limit,
         probe_approved=probe_approved,
         read_only=read_only,
     )
@@ -166,7 +168,15 @@ def test_registry_contains_only_the_four_stable_rest_check_ids() -> None:
         "rest.sql_injection",
         "rest.bola",
     )
-    assert all(not check_type.implemented for check_type in REST_CHECK_REGISTRY.values())
+    assert REST_CHECK_REGISTRY[RestCheckId.RATE_LIMIT.value].implemented
+    assert all(
+        not REST_CHECK_REGISTRY[check_id].implemented
+        for check_id in (
+            RestCheckId.JWT.value,
+            RestCheckId.SQL_INJECTION.value,
+            RestCheckId.BOLA.value,
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -286,6 +296,7 @@ def test_valid_rest_observation_normalizes_into_shared_finding() -> None:
         "response_status": None,
         "baseline_status": None,
         "probe_count": 2,
+        "rate_limit_policy_comparison": None,
     }
     assert finding.severity is None
 
@@ -329,7 +340,7 @@ def test_registered_placeholder_fails_closed_without_request(
         lambda request: (sent.append(request), httpx.Response(200, request=request))[1],
     )
     limiter = CountingLimiter()
-    scanner = make_scanner(limiter=limiter)
+    scanner = make_scanner(check_ids=(RestCheckId.JWT.value,), limiter=limiter)
 
     async def scenario() -> None:
         with pytest.raises(ScannerExecutionError, match="not implemented"):
@@ -365,10 +376,14 @@ def test_checks_receive_only_probe_approved_read_only_operations(
     received_operation_ids: list[tuple[str, ...]] = []
 
     class RecordingCheck:
-        async def run(self, request, target, received_inventory, options):
+        implemented = True
+        check_id = RestCheckId.RATE_LIMIT
+
+        async def run(self, observations, target, received_inventory, options):
             received_operation_ids.append(
                 tuple(operation.operation_id for operation in received_inventory.operations)
             )
+            assert tuple(item.operation_id for item in observations) == ("approved",)
             if False:
                 yield None
 
@@ -381,8 +396,68 @@ def test_checks_receive_only_probe_approved_read_only_operations(
 
     asyncio.run(scenario())
     assert received_operation_ids == [("approved",)]
-    assert sent == []
-    assert limiter.acquires == limiter.releases == 0
+    assert [request.url.path for request in sent] == ["/api/v1/users/17"]
+    assert limiter.acquires == limiter.releases == 1
+
+
+def test_passive_rate_limit_scan_uses_one_permit_per_get_or_head_and_sanitizes_finding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            200,
+            request=request,
+            headers=[("RateLimit-Limit", "20;w=60"), ("X-Diagnostic", "private")],
+            content=b"private response body",
+        )
+
+    clients = install_mock_transport(monkeypatch, handler)
+    limiter = CountingLimiter()
+    inventory = make_inventory(
+        make_operation(
+            operation_id="get_user",
+            expected_rate_limit={"max_requests": 10, "window_seconds": 60},
+        ),
+        make_operation(
+            operation_id="head_user",
+            method="HEAD",
+            path_template="users/{user_id}/summary",
+        ),
+        make_operation(
+            operation_id="post_user",
+            method="POST",
+            path_template="users/{user_id}/search",
+        ),
+    )
+    scanner = make_scanner(
+        inventory=inventory,
+        scope=make_scope(methods=("GET", "HEAD", "POST")),
+        limiter=limiter,
+    )
+
+    async def scenario() -> list[Finding]:
+        findings: list[Finding] = []
+        async with scanner:
+            async for finding in scanner.scan():
+                findings.append(finding)
+        return findings
+
+    findings = asyncio.run(scenario())
+    assert [request.method for request in sent] == ["GET", "HEAD"]
+    assert limiter.acquires == limiter.releases == 2
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.severity is None
+    assert finding.cvss_score is None
+    assert finding.cvss_vector is None
+    assert finding.evidence["rate_limit_policy_comparison"]["advertised_max_requests"] == 20
+    serialized = finding.model_dump_json()
+    assert "private response body" not in serialized
+    assert "private" not in serialized
+    assert clients[0].is_closed
 
 
 def test_no_eligible_operations_fails_before_checks_or_requests(
@@ -406,7 +481,10 @@ def test_no_eligible_operations_fails_before_checks_or_requests(
     calls: list[bool] = []
 
     class RecordingCheck:
-        async def run(self, request, target, received_inventory, options):
+        implemented = True
+        check_id = RestCheckId.RATE_LIMIT
+
+        async def run(self, observations, target, received_inventory, options):
             calls.append(True)
             if False:
                 yield None

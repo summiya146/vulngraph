@@ -13,6 +13,7 @@ from app.scanners.base import BaseScanner
 from app.scanners.exceptions import (
     FindingValidationError,
     ScannerConfigurationError,
+    ScannerExecutionError,
     ScopeViolationError,
 )
 from app.scanners.rest.checks import REST_CHECK_REGISTRY
@@ -23,14 +24,15 @@ from app.scanners.rest.models import (
     RestOperationInventory,
     RestParameterLocation,
 )
+from app.scanners.rest.observations import capture_response_observation
 from app.schemas.scan import ScanOptions, ScanScope, ScanTarget
 
 
 class RestScanner(BaseScanner):
-    """Shared BaseScanner implementation for explicitly inventoried REST APIs.
+    """Passively observe approved REST reads and classify supported checks.
 
-    REST-1 defines the operation and result contracts only. Registered checks
-    are placeholders that fail closed; no vulnerability probes are operational.
+    Rate-limit analysis uses one ordinary GET/HEAD response per eligible
+    operation. Other registered checks remain fail-closed placeholders.
     """
 
     scanner_name = "VulnGraph REST Scanner"
@@ -107,15 +109,41 @@ class RestScanner(BaseScanner):
         return self._selected_check_ids
 
     async def _scan(self) -> AsyncIterator[object]:
-        """Yield check observations in registry order, without owning transport."""
+        """Capture one ordinary response per eligible read operation, then classify."""
         if self._eligible_operation_inventory is None:
             raise ScannerConfigurationError(
                 "no operations are both approved for probing and marked read-only"
             )
 
+        # Fail closed before observation if any selected check is still a
+        # placeholder. This prevents partial traffic before a later failure.
+        for check in self._checks:
+            if not getattr(check, "implemented", False):
+                raise ScannerExecutionError(
+                    f"selected REST check {check.check_id.value!r} is not implemented"
+                )
+
+        response_observations = []
+        for operation in self._eligible_operation_inventory.operations:
+            if operation.method not in {"GET", "HEAD"}:
+                continue
+            path = _render_path_template(operation)
+            url = f"{str(self.target.base_url).rstrip('/')}/{path}"
+            query = {
+                parameter.name: parameter.safe_baseline_value
+                for parameter in operation.parameters
+                if parameter.location is RestParameterLocation.QUERY
+                and parameter.safe_baseline_value is not None
+            }
+            response = await self.request(operation.method, url, params=query or None)
+            response_observations.append(
+                capture_response_observation(operation.operation_id, response)
+            )
+
+        snapshots = tuple(response_observations)
         for check in self._checks:
             async for observation in check.run(
-                self.request,
+                snapshots,
                 self.target,
                 self._eligible_operation_inventory,
                 self.options,

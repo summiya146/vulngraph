@@ -1,7 +1,7 @@
 """REST check registry in deterministic execution order.
 
-All entries are explicit placeholders in REST-1. They fail closed and perform
-no network activity until their individual probe stages are implemented.
+Rate-limit classification is passive and consumes shared scanner snapshots.
+JWT, SQL injection, and BOLA remain fail-closed placeholders.
 """
 
 from __future__ import annotations
@@ -10,13 +10,8 @@ from types import MappingProxyType
 from typing import ClassVar, Mapping
 
 from app.scanners.rest.checks.base import RestCheck, UnimplementedRestCheck
+from app.scanners.rest.checks.rate_limit import RateLimitCheck
 from app.scanners.rest.models import RestCheckId
-
-
-class RateLimitCheck(UnimplementedRestCheck):
-    """Placeholder for the future conservative rate-limit check."""
-
-    check_id: ClassVar[RestCheckId] = RestCheckId.RATE_LIMIT
 
 
 class JwtSecurityCheck(UnimplementedRestCheck):

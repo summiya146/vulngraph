@@ -3,33 +3,17 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import ClassVar, Protocol
-
-import httpx
+from collections.abc import AsyncIterator
+from typing import ClassVar
 
 from app.scanners.exceptions import ScannerExecutionError
 from app.scanners.rest.models import (
     RestCheckId,
     RestObservation,
     RestOperationInventory,
+    RestResponseObservation,
 )
 from app.schemas.scan import ScanOptions, ScanTarget
-
-
-class RestRequest(Protocol):
-    """Narrow request capability supplied by BaseScanner to each check."""
-
-    async def __call__(
-        self,
-        method: str,
-        url: str | httpx.URL,
-        *,
-        params: Mapping[str, object] | Sequence[tuple[str, object]] | None = None,
-        headers: Mapping[str, str] | None = None,
-        content: bytes | str | None = None,
-        json: object | None = None,
-    ) -> httpx.Response: ...
 
 
 class RestCheck(ABC):
@@ -41,12 +25,12 @@ class RestCheck(ABC):
     @abstractmethod
     async def run(
         self,
-        request: RestRequest,
+        observations: tuple[RestResponseObservation, ...],
         target: ScanTarget,
         inventory: RestOperationInventory,
         options: ScanOptions,
     ) -> AsyncIterator[RestObservation]:
-        """Yield observations using only the supplied BaseScanner request capability."""
+        """Classify response snapshots; checks do not receive network capabilities."""
         if False:  # pragma: no cover - declares an async-iterator contract.
             yield None  # type: ignore[misc]
 
@@ -56,7 +40,7 @@ class UnimplementedRestCheck(RestCheck):
 
     async def run(
         self,
-        request: RestRequest,
+        observations: tuple[RestResponseObservation, ...],
         target: ScanTarget,
         inventory: RestOperationInventory,
         options: ScanOptions,

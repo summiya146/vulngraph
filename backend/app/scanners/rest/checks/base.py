@@ -1,4 +1,4 @@
-"""Base contract for REST checks; no check probes are implemented in REST-1."""
+"""Base contract for REST checks; request execution stays in RestScanner."""
 
 from __future__ import annotations
 

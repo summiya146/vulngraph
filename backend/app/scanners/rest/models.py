@@ -25,6 +25,8 @@ _IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
 _PARAMETER_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,127}$")
 _PATH_SEGMENT = re.compile(r"^(?:[A-Za-z0-9._~-]+|\{[A-Za-z_][A-Za-z0-9_]{0,63}\})$")
 _EVIDENCE_CODE = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
+MAX_SQL_INJECTION_PARAMETERS_PER_ASSESSMENT = 5
+_SQL_INJECTION_SIGNAL_CODE = "sql_boolean_differential"
 
 JsonScalar = str | int | float | bool | None
 
@@ -44,6 +46,94 @@ class RestParameterLocation(StrEnum):
     PATH = "path"
     QUERY = "query"
     JSON = "json"
+
+
+class SqlInjectionProbeVariant(StrEnum):
+    """Fixed benign comparison variants; payload text is never part of a plan."""
+
+    TRUE_CONDITION = "true_condition"
+    FALSE_CONDITION = "false_condition"
+
+
+class SqlInjectionProbePlan(BaseModel):
+    """Validated parameter reference and fixed probe sequence, without values."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    operation_id: str = Field(min_length=1, max_length=128)
+    parameter_name: str = Field(min_length=1, max_length=128)
+    variants: tuple[SqlInjectionProbeVariant, ...] = (
+        SqlInjectionProbeVariant.TRUE_CONDITION,
+        SqlInjectionProbeVariant.FALSE_CONDITION,
+    )
+
+    @field_validator("operation_id")
+    @classmethod
+    def validate_operation_id(cls, value: str) -> str:
+        if not _IDENTIFIER.fullmatch(value):
+            raise ValueError("operation_id must be a stable identifier")
+        return value
+
+    @field_validator("parameter_name")
+    @classmethod
+    def validate_parameter_name(cls, value: str) -> str:
+        if not _PARAMETER_NAME.fullmatch(value):
+            raise ValueError("parameter_name must be a simple identifier")
+        return value
+
+    @model_validator(mode="after")
+    def require_fixed_comparison_pair(self) -> SqlInjectionProbePlan:
+        if self.variants != (
+            SqlInjectionProbeVariant.TRUE_CONDITION,
+            SqlInjectionProbeVariant.FALSE_CONDITION,
+        ):
+            raise ValueError("SQL injection plans require the fixed true/false comparison pair")
+        return self
+
+
+class SqlInjectionComparisonEvidence(BaseModel):
+    """Sanitized comparison summary; raw bodies, values, and digests are excluded."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    baseline_status: StrictInt = Field(ge=100, le=599)
+    true_condition_status: StrictInt = Field(ge=100, le=599)
+    false_condition_status: StrictInt = Field(ge=100, le=599)
+    true_condition_matches_baseline: StrictBool
+    false_condition_differs_from_baseline: StrictBool
+    content_type_consistent: StrictBool
+
+    @model_validator(mode="after")
+    def validate_consistent_status_claim(self) -> SqlInjectionComparisonEvidence:
+        if self.true_condition_matches_baseline and (
+            self.true_condition_status != self.baseline_status
+        ):
+            raise ValueError("matching true-condition status must equal baseline status")
+        return self
+
+
+class SqlInjectionProbeResult(BaseModel):
+    """One completed, sanitized baseline/true/false comparison for a parameter."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    operation_id: str = Field(min_length=1, max_length=128)
+    parameter_name: str = Field(min_length=1, max_length=128)
+    comparison: SqlInjectionComparisonEvidence
+
+    @field_validator("operation_id")
+    @classmethod
+    def validate_operation_id(cls, value: str) -> str:
+        if not _IDENTIFIER.fullmatch(value):
+            raise ValueError("operation_id must be a stable identifier")
+        return value
+
+    @field_validator("parameter_name")
+    @classmethod
+    def validate_parameter_name(cls, value: str) -> str:
+        if not _PARAMETER_NAME.fullmatch(value):
+            raise ValueError("parameter_name must be a simple identifier")
+        return value
 
 
 class RateLimitHeaderName(StrEnum):
@@ -108,6 +198,7 @@ class RestResponseObservation(BaseModel):
     operation_id: str = Field(min_length=1, max_length=128)
     status_code: StrictInt = Field(ge=100, le=599)
     rate_limit_headers: tuple[RateLimitHeaderObservation, ...] = Field(default=())
+    sql_injection_comparisons: tuple[SqlInjectionProbeResult, ...] = Field(default=())
 
     @field_validator("operation_id")
     @classmethod
@@ -121,6 +212,16 @@ class RestResponseObservation(BaseModel):
         names = [header.name for header in self.rate_limit_headers]
         if len(names) != len(set(names)):
             raise ValueError("rate-limit header names must have one sanitized sample each")
+        if any(
+            comparison.operation_id != self.operation_id
+            for comparison in self.sql_injection_comparisons
+        ):
+            raise ValueError("SQL comparison results must match the response operation")
+        parameter_names = [
+            comparison.parameter_name for comparison in self.sql_injection_comparisons
+        ]
+        if len(parameter_names) != len(set(parameter_names)):
+            raise ValueError("SQL comparison results must not repeat a parameter")
         return self
 
 
@@ -150,6 +251,10 @@ class RestParameter(BaseModel):
     location: RestParameterLocation
     safe_baseline_value: JsonScalar
     sensitive: StrictBool = False
+    sql_injection_test_approved: StrictBool = Field(
+        default=False,
+        description="Explicitly opt this nonsensitive query parameter into SQL injection testing.",
+    )
 
     @field_validator("name")
     @classmethod
@@ -178,6 +283,17 @@ class RestParameter(BaseModel):
                 raise ValueError("path parameters require a safe, single-segment baseline value")
         return self
 
+    @model_validator(mode="after")
+    def validate_sql_injection_eligibility(self) -> RestParameter:
+        if self.sql_injection_test_approved:
+            if self.sensitive:
+                raise ValueError("sensitive parameters cannot be approved for SQL injection testing")
+            if self.location is not RestParameterLocation.QUERY:
+                raise ValueError("SQL injection testing initially supports query parameters only")
+            if not isinstance(self.safe_baseline_value, str):
+                raise ValueError("SQL injection testing requires a string baseline value")
+        return self
+
 
 class RestOperation(BaseModel):
     """A relative REST operation and explicit permission metadata for probes."""
@@ -197,6 +313,14 @@ class RestOperation(BaseModel):
     expected_rate_limit: ExpectedRateLimitPolicy | None = None
     probe_approved: StrictBool
     read_only: StrictBool
+    sql_injection_test_approved: StrictBool = Field(
+        default=False,
+        description="Explicitly opt this operation into controlled SQL injection testing.",
+    )
+    synthetic_test_data_approved: StrictBool = Field(
+        default=False,
+        description="Assert that the operation is limited to synthetic test data.",
+    )
 
     @field_validator("operation_id")
     @classmethod
@@ -254,6 +378,21 @@ class RestOperation(BaseModel):
         }
         if placeholders != path_parameters:
             raise ValueError("path placeholders must match the declared path parameters")
+
+        sql_parameters = tuple(
+            parameter for parameter in self.parameters if parameter.sql_injection_test_approved
+        )
+        if sql_parameters and not self.sql_injection_test_approved:
+            raise ValueError("SQL-approved parameters require operation-level SQL approval")
+        if self.sql_injection_test_approved:
+            if self.method != "GET":
+                raise ValueError("SQL injection testing is initially limited to GET operations")
+            if not self.probe_approved or not self.read_only:
+                raise ValueError("SQL injection testing requires an approved read-only operation")
+            if not self.synthetic_test_data_approved:
+                raise ValueError("SQL injection testing requires synthetic test data approval")
+            if not sql_parameters:
+                raise ValueError("SQL injection approval requires an approved query parameter")
         return self
 
 
@@ -269,6 +408,15 @@ class RestOperationInventory(BaseModel):
         ids = [operation.operation_id for operation in self.operations]
         if len(ids) != len(set(ids)):
             raise ValueError("operation_id values must be unique")
+        sql_parameter_count = sum(
+            parameter.sql_injection_test_approved
+            for operation in self.operations
+            for parameter in operation.parameters
+        )
+        if sql_parameter_count > MAX_SQL_INJECTION_PARAMETERS_PER_ASSESSMENT:
+            raise ValueError(
+                "SQL injection approved parameters exceed the assessment maximum of five"
+            )
         return self
 
 
@@ -282,6 +430,7 @@ class RestEvidence(BaseModel):
     baseline_status: int | None = Field(default=None, ge=100, le=599)
     probe_count: int | None = Field(default=None, ge=0)
     rate_limit_policy_comparison: RateLimitPolicyComparison | None = None
+    sql_injection_comparison: SqlInjectionComparisonEvidence | None = None
 
     @field_validator("signal_codes")
     @classmethod
@@ -321,3 +470,31 @@ class RestObservation(BaseModel):
         if value is not None and not _PARAMETER_NAME.fullmatch(value):
             raise ValueError("parameter_name must be a simple identifier")
         return value
+
+    @model_validator(mode="after")
+    def validate_sql_injection_evidence(self) -> RestObservation:
+        comparison = self.evidence.sql_injection_comparison
+        if self.check_id is not RestCheckId.SQL_INJECTION:
+            if comparison is not None:
+                raise ValueError("SQL comparison evidence is only valid for the SQL injection check")
+            return self
+
+        if (
+            self.parameter_name is None
+            or comparison is None
+            or self.evidence.signal_codes != (_SQL_INJECTION_SIGNAL_CODE,)
+        ):
+            raise ValueError("SQL injection observations require sanitized comparison evidence")
+        statuses = (
+            comparison.baseline_status,
+            comparison.true_condition_status,
+            comparison.false_condition_status,
+        )
+        if (
+            any(not 200 <= status < 300 for status in statuses)
+            or not comparison.true_condition_matches_baseline
+            or not comparison.false_condition_differs_from_baseline
+            or not comparison.content_type_consistent
+        ):
+            raise ValueError("SQL injection observations require a complete positive differential")
+        return self

@@ -13,7 +13,7 @@ The orchestrator provides a validated `ScanTarget`, the effective `ScanScope` pr
 - `async connect()` to create its HTTPX `AsyncClient` with an explicit timeout, TLS verification enabled, and automatic redirects disabled.
 - Async context management. Entry connects; exit closes the client, including after failure or cancellation.
 - `async scan()` as a public asynchronous iterator of validated `Finding` objects.
-- `async request(method, url, *, params=None, headers=None, content=None, json=None)` as the shared outbound request helper. Protocol scanners must use it for every request. The explicit arguments exclude custom authentication flows, hooks, transports, redirect controls, and arbitrary HTTPX options.
+- `async request(method, url, *, params=None, headers=None, content=None, json=None, max_response_bytes=None)` as the shared outbound request helper. Protocol scanners must use it for every request. The explicit arguments exclude custom authentication flows, hooks, transports, redirect controls, and arbitrary HTTPX options. When `max_response_bytes` is supplied, BaseScanner requests identity encoding, reads the response as a stream, and retains no more than that many body bytes. Oversized or encoded responses are returned as incomplete with an empty body so callers can treat them as inconclusive. Without the option, existing response behavior is unchanged.
 - `async close()` to release the owned HTTPX client.
 
 REST and GraphQL subclasses implement:

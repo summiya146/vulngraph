@@ -1,7 +1,8 @@
 """REST check registry in deterministic execution order.
 
-Rate-limit classification is passive and consumes shared scanner snapshots.
-JWT, SQL injection, and BOLA remain fail-closed placeholders.
+Rate-limit classification is passive. SQL injection consumes only complete,
+bounded comparisons produced centrally by RestScanner. JWT and BOLA remain
+fail-closed placeholders.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from typing import ClassVar, Mapping
 
 from app.scanners.rest.checks.base import RestCheck, UnimplementedRestCheck
 from app.scanners.rest.checks.rate_limit import RateLimitCheck
+from app.scanners.rest.checks.sql_injection_check import SqlInjectionCheck
 from app.scanners.rest.models import RestCheckId
 
 
@@ -18,12 +20,6 @@ class JwtSecurityCheck(UnimplementedRestCheck):
     """Placeholder for the future JWT security check."""
 
     check_id: ClassVar[RestCheckId] = RestCheckId.JWT
-
-
-class SqlInjectionCheck(UnimplementedRestCheck):
-    """Placeholder for the future non-destructive SQL injection check."""
-
-    check_id: ClassVar[RestCheckId] = RestCheckId.SQL_INJECTION
 
 
 class BolaCheck(UnimplementedRestCheck):

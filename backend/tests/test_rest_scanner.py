@@ -169,14 +169,9 @@ def test_registry_contains_only_the_four_stable_rest_check_ids() -> None:
         "rest.bola",
     )
     assert REST_CHECK_REGISTRY[RestCheckId.RATE_LIMIT.value].implemented
-    assert all(
-        not REST_CHECK_REGISTRY[check_id].implemented
-        for check_id in (
-            RestCheckId.JWT.value,
-            RestCheckId.SQL_INJECTION.value,
-            RestCheckId.BOLA.value,
-        )
-    )
+    assert REST_CHECK_REGISTRY[RestCheckId.SQL_INJECTION.value].implemented
+    assert not REST_CHECK_REGISTRY[RestCheckId.JWT.value].implemented
+    assert not REST_CHECK_REGISTRY[RestCheckId.BOLA.value].implemented
 
 
 @pytest.mark.parametrize(

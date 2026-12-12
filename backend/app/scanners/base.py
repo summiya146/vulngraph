@@ -23,6 +23,9 @@ from app.scanners.exceptions import (
 from app.schemas.scan import ScanOptions, ScanScope, ScanTarget
 
 
+RESPONSE_BODY_COMPLETE_EXTENSION = "vulngraph.response_body_complete"
+
+
 class BaseScanner(ABC):
     """Own the shared scan inputs and HTTPX client's asynchronous lifecycle.
 
@@ -45,6 +48,7 @@ class BaseScanner(ABC):
             "__aexit__",
             "_validate_request_scope",
             "_validate_target_scope_compatibility",
+            "_send_bounded_response",
             "_close_shielded",
             "_close_preserving",
         }
@@ -155,6 +159,7 @@ class BaseScanner(ABC):
         headers: Mapping[str, str] | None = None,
         content: bytes | str | None = None,
         json: object | None = None,
+        max_response_bytes: int | None = None,
     ) -> httpx.Response:
         """Validate and send exactly one unauthenticated HTTP attempt.
 
@@ -163,13 +168,37 @@ class BaseScanner(ABC):
         redirects, and arbitrary request options are intentionally unsupported.
         Static authorization headers are also unsupported until credentials can
         be resolved through a dedicated secure integration.
+
+        ``max_response_bytes`` opts into streaming and limits retained response
+        bytes before the response is returned. Incomplete bodies are returned
+        with an extension marker and an empty content buffer.
         """
         request_url, _request_path, normalized_method = self._validate_request_scope(method, url)
         if self._client is None or self._client.is_closed:
             raise ScannerConfigurationError("scanner must be connected before making requests")
+        if max_response_bytes is not None and (
+            type(max_response_bytes) is not int or max_response_bytes <= 0
+        ):
+            raise ScannerConfigurationError("max_response_bytes must be a positive integer")
 
         safe_headers = dict(headers) if headers is not None else None
         _validate_request_headers(safe_headers)
+        if max_response_bytes is not None:
+            safe_headers = safe_headers or {}
+            accepted_encodings = [
+                value for name, value in safe_headers.items()
+                if str(name).lower() == "accept-encoding"
+            ]
+            if accepted_encodings and (
+                len(accepted_encodings) != 1
+                or type(accepted_encodings[0]) is not str
+                or accepted_encodings[0].lower() != "identity"
+            ):
+                raise ScannerConfigurationError(
+                    "bounded response requests require Accept-Encoding: identity"
+                )
+            if not accepted_encodings:
+                safe_headers["Accept-Encoding"] = "identity"
         try:
             outbound_request = self._client.build_request(
                 normalized_method,
@@ -193,6 +222,11 @@ class BaseScanner(ABC):
             raise ScopeViolationError("constructed request destination changed during validation")
         try:
             async with self.limiter.request_permit():
+                if max_response_bytes is not None:
+                    return await self._send_bounded_response(
+                        outbound_request,
+                        max_response_bytes,
+                    )
                 return await self._client.send(
                     outbound_request,
                     auth=None,
@@ -200,6 +234,70 @@ class BaseScanner(ABC):
                 )
         except httpx.RequestError as exc:
             raise ScannerTransportError("HTTP transport request failed") from exc
+
+    async def _send_bounded_response(
+        self,
+        request: httpx.Request,
+        max_response_bytes: int,
+    ) -> httpx.Response:
+        """Retain at most the configured bytes from raw chunks and always close the stream.
+
+        Iterate the raw async stream directly instead of HTTPX's ``aiter_raw``:
+        HTTPX 0.29's ``aiter_raw`` passes each transport chunk through a
+        ``ByteChunker`` that buffers the whole incoming chunk before splitting
+        it. This method checks each raw chunk before adding it to ``body``.
+        The HTTP transport still allocates a chunk before yielding it, so this
+        bounds retained response bytes, not transport-level transient memory.
+        """
+        if self._client is None or self._client.is_closed:
+            raise ScannerConfigurationError("scanner must be connected before making requests")
+
+        streamed = await self._client.send(
+            request,
+            auth=None,
+            follow_redirects=False,
+            stream=True,
+        )
+        primary_error: BaseException | None = None
+        try:
+            body = bytearray()
+            complete = True
+            encodings = streamed.headers.get_list("content-encoding")
+            if any(encoding.strip().lower() not in {"", "identity"} for encoding in encodings):
+                complete = False
+            else:
+                # ``Response.aiter_raw(chunk_size=...)`` uses ByteChunker and
+                # may buffer an entire raw chunk before yielding split pieces.
+                # Consume the response's raw stream directly so the configured
+                # retained-byte limit is checked at every transport chunk.
+                async for chunk in streamed.stream:
+                    remaining = max_response_bytes - len(body)
+                    if len(chunk) > remaining:
+                        complete = False
+                        break
+                    body.extend(chunk)
+
+            extensions = dict(streamed.extensions)
+            extensions[RESPONSE_BODY_COMPLETE_EXTENSION] = complete
+            return httpx.Response(
+                status_code=streamed.status_code,
+                headers=streamed.headers,
+                content=bytes(body) if complete else b"",
+                request=request,
+                extensions=extensions,
+            )
+        except BaseException as exc:
+            primary_error = exc
+            raise
+        finally:
+            try:
+                await _close_response_shielded(streamed)
+            except BaseException as cleanup_error:
+                if primary_error is None:
+                    raise
+                primary_error.add_note(
+                    f"HTTP response cleanup also failed ({type(cleanup_error).__name__})."
+                )
 
     def _validate_request_scope(
         self,
@@ -296,6 +394,19 @@ class BaseScanner(ABC):
             raise ScopeViolationError(
                 "effective scope paths do not permit any path under the target URL path prefix"
             )
+
+
+async def _close_response_shielded(response: httpx.Response) -> None:
+    """Finish closing a streamed response even when its caller is cancelled."""
+    cleanup_task = asyncio.create_task(response.aclose())
+    try:
+        await asyncio.shield(cleanup_task)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.shield(cleanup_task)
+        except BaseException:
+            pass
+        raise
 
 
 def _origin(url: AnyHttpUrl | httpx.URL) -> tuple[str, str, int]:

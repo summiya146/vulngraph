@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from hashlib import sha256
 from uuid import UUID
 
+import httpx
 from pydantic import ValidationError
 
 from app.core.request_limits import AssessmentRequestLimiter
 from app.domain.finding import Finding, Protocol
-from app.scanners.base import BaseScanner
+from app.scanners.base import BaseScanner, RESPONSE_BODY_COMPLETE_EXTENSION
 from app.scanners.exceptions import (
     FindingValidationError,
     ScannerConfigurationError,
@@ -18,21 +20,39 @@ from app.scanners.exceptions import (
 )
 from app.scanners.rest.checks import REST_CHECK_REGISTRY
 from app.scanners.rest.checks.base import RestCheck
+from app.scanners.rest.checks.sql_injection import (
+    _is_trusted_sql_observation,
+    _trust_completed_bounded_result,
+)
 from app.scanners.rest.models import (
+    MAX_SQL_INJECTION_PARAMETERS_PER_ASSESSMENT,
+    RestCheckId,
     RestObservation,
     RestOperation,
     RestOperationInventory,
+    RestParameter,
     RestParameterLocation,
+    RestResponseObservation,
+    SqlInjectionComparisonEvidence,
+    SqlInjectionProbePlan,
+    SqlInjectionProbeResult,
+    SqlInjectionProbeVariant,
 )
 from app.scanners.rest.observations import capture_response_observation
 from app.schemas.scan import ScanOptions, ScanScope, ScanTarget
+
+
+MAX_SQL_INJECTION_RESPONSE_BODY_BYTES = 64 * 1024
+_TRUE_CONDITION_SUFFIX = "' AND '1'='1"
+_FALSE_CONDITION_SUFFIX = "' AND '1'='2"
 
 
 class RestScanner(BaseScanner):
     """Passively observe approved REST reads and classify supported checks.
 
     Rate-limit analysis uses one ordinary GET/HEAD response per eligible
-    operation. Other registered checks remain fail-closed placeholders.
+    operation. SQL comparisons use the fixed REST-3B request plan and only
+    complete, bounded results are passed to the registered classifier.
     """
 
     scanner_name = "VulnGraph REST Scanner"
@@ -59,6 +79,21 @@ class RestScanner(BaseScanner):
             raise ScannerConfigurationError(
                 "operation_inventory must be a validated RestOperationInventory"
             )
+        sql_parameter_count = sum(
+            parameter.sql_injection_test_approved
+            for operation in operation_inventory.operations
+            for parameter in operation.parameters
+        )
+        if sql_parameter_count > MAX_SQL_INJECTION_PARAMETERS_PER_ASSESSMENT:
+            raise ScannerConfigurationError(
+                "SQL injection approved parameters exceed the assessment maximum of five"
+            )
+        try:
+            operation_inventory = RestOperationInventory.model_validate(
+                operation_inventory.model_dump(mode="python")
+            )
+        except ValidationError as exc:
+            raise ScannerConfigurationError("operation_inventory failed validation") from exc
         if not isinstance(assessment_id, UUID):
             raise ScannerConfigurationError("assessment_id must be a UUID")
 
@@ -82,6 +117,7 @@ class RestScanner(BaseScanner):
         )
         self.assessment_id = assessment_id
         self.operation_inventory = operation_inventory
+        self._sql_probe_plans = _create_sql_probe_plans(operation_inventory)
         self._operations_by_id = {
             operation.operation_id: operation
             for operation in operation_inventory.operations
@@ -99,6 +135,13 @@ class RestScanner(BaseScanner):
             if eligible_operations
             else None
         )
+        if self._eligible_operation_inventory is not None:
+            # Use the exact operation instances carried through the eligible
+            # check inventory for both result sealing and Finding validation.
+            self._operations_by_id.update(
+                (operation.operation_id, operation)
+                for operation in self._eligible_operation_inventory.operations
+            )
 
         super().__init__(target=target, scope=scope, options=options, limiter=limiter)
         self._validate_inventory_scope()
@@ -123,32 +166,146 @@ class RestScanner(BaseScanner):
                     f"selected REST check {check.check_id.value!r} is not implemented"
                 )
 
-        response_observations = []
+        plans_by_operation: dict[str, tuple[SqlInjectionProbePlan, ...]] = {}
+        if RestCheckId.SQL_INJECTION.value in self._selected_check_ids:
+            for plan in self._sql_probe_plans:
+                plans_by_operation[plan.operation_id] = (
+                    *plans_by_operation.get(plan.operation_id, ()),
+                    plan,
+                )
+
         for operation in self._eligible_operation_inventory.operations:
             if operation.method not in {"GET", "HEAD"}:
                 continue
             path = _render_path_template(operation)
             url = f"{str(self.target.base_url).rstrip('/')}/{path}"
-            query = {
-                parameter.name: parameter.safe_baseline_value
-                for parameter in operation.parameters
-                if parameter.location is RestParameterLocation.QUERY
-                and parameter.safe_baseline_value is not None
-            }
-            response = await self.request(operation.method, url, params=query or None)
-            response_observations.append(
-                capture_response_observation(operation.operation_id, response)
+            query = _baseline_query_params(operation)
+            response = await self.request(
+                operation.method,
+                url,
+                params=query or None,
+                max_response_bytes=(
+                    MAX_SQL_INJECTION_RESPONSE_BODY_BYTES
+                    if plans_by_operation.get(operation.operation_id)
+                    else None
+                ),
             )
+            baseline_snapshot = capture_response_observation(operation.operation_id, response)
+            # Run passive checks against the ordinary response before SQL
+            # comparisons. This preserves deterministic registry order for
+            # each operation and avoids repeating passive classifications.
+            for check in self._checks:
+                async for observation in check.run(
+                    (baseline_snapshot,),
+                    self.target,
+                    self._eligible_operation_inventory,
+                    self.options,
+                ):
+                    yield observation
 
-        snapshots = tuple(response_observations)
-        for check in self._checks:
-            async for observation in check.run(
-                snapshots,
-                self.target,
-                self._eligible_operation_inventory,
-                self.options,
-            ):
-                yield observation
+            for plan in plans_by_operation.get(operation.operation_id, ()):
+                result = await self._execute_sql_probe_plan(operation, plan, response)
+                if result is None:
+                    continue
+                comparison_snapshot = RestResponseObservation(
+                    operation_id=operation.operation_id,
+                    status_code=baseline_snapshot.status_code,
+                    sql_injection_comparisons=(result,),
+                )
+                for check in self._checks:
+                    if check.check_id is not RestCheckId.SQL_INJECTION:
+                        continue
+                    async for observation in check.run(
+                        (comparison_snapshot,),
+                        self.target,
+                        self._eligible_operation_inventory,
+                        self.options,
+                    ):
+                        yield observation
+
+    async def _execute_sql_probe_plan(
+        self,
+        operation: RestOperation,
+        plan: SqlInjectionProbePlan,
+        baseline_response: httpx.Response,
+    ) -> SqlInjectionProbeResult | None:
+        """Execute exactly the fixed pair through BaseScanner for one approved query.
+
+        This internal execution path is reached only after scan preflight has
+        established that every selected check is implemented. SQL remains a
+        fail-closed registry placeholder until REST-3C.
+        """
+        if plan.operation_id != operation.operation_id:
+            raise ScannerConfigurationError("SQL probe plan references a different operation")
+        if not operation.sql_injection_test_approved or not operation.synthetic_test_data_approved:
+            raise ScannerConfigurationError("SQL probe operation lacks explicit approval")
+        if operation.method != "GET" or not operation.probe_approved or not operation.read_only:
+            raise ScannerConfigurationError("SQL probes require an approved read-only GET operation")
+
+        parameter = next(
+            (
+                item
+                for item in operation.parameters
+                if item.name == plan.parameter_name
+                and item.location is RestParameterLocation.QUERY
+            ),
+            None,
+        )
+        if (
+            parameter is None
+            or not parameter.sql_injection_test_approved
+            or parameter.sensitive
+            or not isinstance(parameter.safe_baseline_value, str)
+        ):
+            raise ScannerConfigurationError("SQL probe parameter is not explicitly approved")
+
+        baseline_signature = _bounded_response_signature(baseline_response)
+        if baseline_signature is None:
+            return None
+
+        url = f"{str(self.target.base_url).rstrip('/')}/{_render_path_template(operation)}"
+        true_response: httpx.Response | None = None
+        false_response: httpx.Response | None = None
+        for variant in plan.variants:
+            params = _comparison_query_params(operation, parameter, variant)
+            response = await self.request(
+                "GET",
+                url,
+                params=params or None,
+                max_response_bytes=MAX_SQL_INJECTION_RESPONSE_BODY_BYTES,
+            )
+            if variant is SqlInjectionProbeVariant.TRUE_CONDITION:
+                true_response = response
+            else:
+                false_response = response
+
+        # A fixed plan is validated as an ordered pair. Keep a defensive check
+        # so a future model change cannot create partial comparison evidence.
+        if true_response is None or false_response is None:
+            raise ScannerConfigurationError("SQL comparison plan did not complete both requests")
+        true_signature = _bounded_response_signature(true_response)
+        false_signature = _bounded_response_signature(false_response)
+        if true_signature is None or false_signature is None:
+            return None
+
+        comparison = SqlInjectionComparisonEvidence(
+            baseline_status=baseline_signature[0],
+            true_condition_status=true_signature[0],
+            false_condition_status=false_signature[0],
+            true_condition_matches_baseline=true_signature == baseline_signature,
+            false_condition_differs_from_baseline=false_signature != baseline_signature,
+            content_type_consistent=(
+                baseline_signature[1] == true_signature[1] == false_signature[1]
+            ),
+        )
+        return _trust_completed_bounded_result(
+            SqlInjectionProbeResult(
+                operation_id=operation.operation_id,
+                parameter_name=parameter.name,
+                comparison=comparison,
+            ),
+            operation,
+        )
 
     def normalize_result(self, observation: object) -> Finding:
         """Validate a REST observation and map it to the shared Finding model."""
@@ -168,6 +325,13 @@ class RestScanner(BaseScanner):
         operation = self._operations_by_id.get(normalized.operation_id)
         if operation is None:
             raise FindingValidationError("REST observation references an unknown operation")
+        if (
+            normalized.check_id is RestCheckId.SQL_INJECTION
+            and not _is_trusted_sql_observation(observation, operation)
+        ):
+            raise FindingValidationError(
+                "SQL injection observation was not produced by the trusted classifier"
+            )
         if normalized.operation_id not in self._eligible_operation_ids:
             raise FindingValidationError(
                 "REST observation references an operation not approved for probing"
@@ -180,6 +344,42 @@ class RestScanner(BaseScanner):
                 "REST observation references an unknown operation parameter"
             )
 
+        if normalized.check_id is RestCheckId.SQL_INJECTION:
+            sql_parameter = next(
+                (
+                    parameter
+                    for parameter in operation.parameters
+                    if parameter.name == normalized.parameter_name
+                    and parameter.location is RestParameterLocation.QUERY
+                ),
+                None,
+            )
+            if (
+                operation.method != "GET"
+                or not operation.sql_injection_test_approved
+                or not operation.synthetic_test_data_approved
+                or not operation.probe_approved
+                or not operation.read_only
+                or sql_parameter is None
+                or not sql_parameter.sql_injection_test_approved
+                or sql_parameter.sensitive
+                or not isinstance(sql_parameter.safe_baseline_value, str)
+                or normalized.confidence.value not in {"low", "medium"}
+            ):
+                raise FindingValidationError(
+                    "SQL injection observation does not match approved operation metadata"
+                )
+
+        finding_evidence = normalized.evidence.model_dump(mode="json")
+        if normalized.check_id is RestCheckId.SQL_INJECTION:
+            # The classifier only emits an approved, nonsensitive query
+            # parameter name; preserve it as useful, nonsecret Finding context.
+            finding_evidence["parameter_name"] = normalized.parameter_name
+        # Keep existing REST-1 / REST-2 evidence payloads unchanged until a
+        # SQL comparison is actually present.
+        if normalized.evidence.sql_injection_comparison is None:
+            finding_evidence.pop("sql_injection_comparison", None)
+
         try:
             return Finding(
                 assessment_id=self.assessment_id,
@@ -189,7 +389,7 @@ class RestScanner(BaseScanner):
                 protocol=Protocol.REST,
                 endpoint=f"/{operation.path_template}",
                 http_method=operation.method,
-                evidence=normalized.evidence.model_dump(mode="json"),
+                evidence=finding_evidence,
                 remediation=normalized.remediation,
                 confidence=normalized.confidence,
                 scanner_name=self.scanner_name,
@@ -223,3 +423,239 @@ def _render_path_template(operation: RestOperation) -> str:
         if parameter.location is RestParameterLocation.PATH
     }
     return operation.path_template.format_map(path_values)
+
+
+def _create_sql_probe_plans(
+    inventory: RestOperationInventory,
+) -> tuple[SqlInjectionProbePlan, ...]:
+    """Centrally plan only explicitly approved parameters within the cap."""
+    plans: list[SqlInjectionProbePlan] = []
+    for operation in inventory.operations:
+        approved_parameters = tuple(
+            parameter for parameter in operation.parameters
+            if parameter.sql_injection_test_approved
+        )
+        if approved_parameters and not operation.sql_injection_test_approved:
+            raise ScannerConfigurationError(
+                "SQL-approved parameters require operation-level SQL approval"
+            )
+        if operation.sql_injection_test_approved:
+            if (
+                operation.method != "GET"
+                or not operation.probe_approved
+                or not operation.read_only
+                or not operation.synthetic_test_data_approved
+                or not approved_parameters
+            ):
+                raise ScannerConfigurationError(
+                    "SQL probe operations require GET, read-only, synthetic-data approval"
+                )
+            for parameter in approved_parameters:
+                if (
+                    parameter.location is not RestParameterLocation.QUERY
+                    or parameter.sensitive
+                    or not isinstance(parameter.safe_baseline_value, str)
+                ):
+                    raise ScannerConfigurationError(
+                        "SQL probes require approved nonsensitive string query parameters"
+                    )
+                plans.append(
+                    SqlInjectionProbePlan(
+                        operation_id=operation.operation_id,
+                        parameter_name=parameter.name,
+                    )
+                )
+    if len(plans) > MAX_SQL_INJECTION_PARAMETERS_PER_ASSESSMENT:
+        raise ScannerConfigurationError(
+            "SQL injection approved parameters exceed the assessment maximum of five"
+        )
+    return tuple(plans)
+
+
+def _baseline_query_params(operation: RestOperation) -> dict[str, object]:
+    """Build a new mapping matching the ordinary inventory baseline request."""
+    return {
+        parameter.name: parameter.safe_baseline_value
+        for parameter in operation.parameters
+        if parameter.location is RestParameterLocation.QUERY
+        and parameter.safe_baseline_value is not None
+    }
+
+
+def _comparison_query_params(
+    operation: RestOperation,
+    tested_parameter: RestParameter,
+    variant: SqlInjectionProbeVariant,
+) -> dict[str, object]:
+    """Copy all query baselines and change only the approved parameter."""
+    suffix = (
+        _TRUE_CONDITION_SUFFIX
+        if variant is SqlInjectionProbeVariant.TRUE_CONDITION
+        else _FALSE_CONDITION_SUFFIX
+    )
+    params: dict[str, object] = {}
+    for parameter in operation.parameters:
+        if parameter.location is not RestParameterLocation.QUERY:
+            continue
+        value = parameter.safe_baseline_value
+        if value is None:
+            continue
+        params[parameter.name] = (
+            f"{value}{suffix}" if parameter.name == tested_parameter.name else value
+        )
+    return params
+
+
+def _bounded_response_signature(response: httpx.Response) -> tuple[int, str, str] | None:
+    """Create a transient signature only for small, successful textual replies."""
+    if response.extensions.get(RESPONSE_BODY_COMPLETE_EXTENSION) is False:
+        return None
+    if not 200 <= response.status_code < 300:
+        return None
+    body = response.content
+    if not body or len(body) > MAX_SQL_INJECTION_RESPONSE_BODY_BYTES:
+        return None
+    content_types = response.headers.get_list("content-type")
+    if len(content_types) != 1:
+        return None
+    content_type = _parse_supported_content_type(content_types[0])
+    if content_type is None:
+        return None
+    # Digest remains a short-lived in-memory comparison value. It is never
+    # included in a response observation, log, exception, or Finding.
+    return response.status_code, content_type, sha256(body).hexdigest()
+
+
+def _parse_supported_content_type(value: str) -> str | None:
+    """Parse a single strict ASCII Content-Type value and return its identity.
+
+    The parser accepts RFC token syntax, optional SP/HTAB, and well-formed
+    token or quoted-string parameters. Duplicate parameters and unsupported
+    or malformed values are inconclusive. Parameter names are case-folded;
+    charset values are case-insensitive. The returned canonical value is used
+    only for in-memory compatibility checks and is never added to evidence.
+    """
+    if not isinstance(value, str) or any(
+        ord(character) > 0xFF
+        or ord(character) == 0x7F
+        or (ord(character) < 0x20 and character != "\t")
+        for character in value
+    ):
+        return None
+
+    def is_token_character(character: str) -> bool:
+        return character.isascii() and (
+            character.isalnum() or character in "!#$%&'*+-.^_`|~"
+        )
+
+    length = len(value)
+    index = 0
+
+    def skip_ows(position: int) -> int:
+        while position < length and value[position] in " \t":
+            position += 1
+        return position
+
+    def read_token(position: int) -> tuple[str, int]:
+        start = position
+        while position < length and is_token_character(value[position]):
+            position += 1
+        return value[start:position], position
+
+    index = skip_ows(index)
+    media_type, index = read_token(index)
+    if not media_type or index >= length or value[index] != "/":
+        return None
+    index += 1
+    subtype, index = read_token(index)
+    if not subtype:
+        return None
+
+    normalized_type = media_type.lower()
+    normalized_subtype = subtype.lower()
+    if "*" in normalized_type or "*" in normalized_subtype:
+        return None
+    if not (
+        (normalized_type == "application" and normalized_subtype == "json")
+        or (
+            normalized_type == "application"
+            and normalized_subtype.endswith("+json")
+            and len(normalized_subtype) > len("+json")
+        )
+        or normalized_type == "text"
+    ):
+        return None
+
+    parameters: dict[str, str] = {}
+    while True:
+        index = skip_ows(index)
+        if index == length:
+            break
+        if value[index] != ";":
+            return None
+        index = skip_ows(index + 1)
+        name, index = read_token(index)
+        if not name:
+            return None
+        normalized_name = name.lower()
+        if normalized_name in parameters:
+            return None
+        index = skip_ows(index)
+        if index >= length or value[index] != "=":
+            return None
+        index = skip_ows(index + 1)
+        if index >= length:
+            return None
+
+        if value[index] == '"':
+            index += 1
+            parsed_value: list[str] = []
+            closed = False
+            while index < length:
+                character = value[index]
+                codepoint = ord(character)
+                if character == '"':
+                    index += 1
+                    closed = True
+                    break
+                if character == "\\":
+                    index += 1
+                    if index >= length:
+                        return None
+                    escaped = value[index]
+                    escaped_codepoint = ord(escaped)
+                    if not (
+                        escaped == "\t"
+                        or 0x20 <= escaped_codepoint <= 0x7E
+                        or 0x80 <= escaped_codepoint <= 0xFF
+                    ):
+                        return None
+                    parsed_value.append(escaped)
+                    index += 1
+                    continue
+                if not (
+                    character == "\t"
+                    or codepoint == 0x20
+                    or codepoint == 0x21
+                    or 0x23 <= codepoint <= 0x5B
+                    or 0x5D <= codepoint <= 0x7E
+                    or 0x80 <= codepoint <= 0xFF
+                ):
+                    return None
+                parsed_value.append(character)
+                index += 1
+            if not closed:
+                return None
+            parameter_value = "".join(parsed_value)
+        else:
+            parameter_value, index = read_token(index)
+            if not parameter_value:
+                return None
+
+        if normalized_name == "charset":
+            parameter_value = parameter_value.lower()
+        parameters[normalized_name] = parameter_value
+
+    # Include normalized parameters in compatibility comparisons. Sorting
+    # makes parameter order immaterial while retaining differing values.
+    return f"{normalized_type}/{normalized_subtype};{tuple(sorted(parameters.items()))!r}"

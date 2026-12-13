@@ -6,7 +6,7 @@ from threading import Barrier
 
 import pytest
 
-from app.core.jwt_contracts import IssuedSyntheticJwt, JwtTestVariant
+from app.core.jwt_contracts import IssuedSyntheticJwt, JwtTestVariant, LeaseValidityBinding
 
 
 class FakeClock:
@@ -28,7 +28,7 @@ def make_handoff(
     lease_state = valid if valid is not None else [True]
     return IssuedSyntheticJwt(
         "synthetic.jwt.token",
-        lease_is_valid=lambda: lease_state[0],
+        lease_binding=LeaseValidityBinding(lambda: lease_state[0]),
         lease_expires_at=lease_deadline,
         ttl_seconds=ttl_seconds,
         monotonic_clock=current_clock,
@@ -60,7 +60,7 @@ def test_handoff_repr_and_string_are_redacted_and_not_serializable() -> None:
     token = "eyJhbGciOiJIUzI1NiJ9.synthetic-secret-signature"
     handoff = IssuedSyntheticJwt(
         token,
-        lease_is_valid=lambda: True,
+        lease_binding=LeaseValidityBinding(lambda: True),
         lease_expires_at=200.0,
         ttl_seconds=20.0,
         monotonic_clock=FakeClock(),
@@ -80,6 +80,25 @@ def test_handoff_consumes_once() -> None:
     assert handoff.consume() == "synthetic.jwt.token"
     with pytest.raises(RuntimeError, match="unavailable"):
         handoff.consume()
+
+
+def test_handoff_binding_is_opaque_exact_and_immutable() -> None:
+    binding = LeaseValidityBinding(lambda: True)
+    handoff = IssuedSyntheticJwt(
+        "synthetic.jwt.token",
+        lease_binding=binding,
+        lease_expires_at=200.0,
+        ttl_seconds=20.0,
+        monotonic_clock=FakeClock(),
+    )
+
+    assert handoff._is_bound_to(binding)
+    assert not handoff._is_bound_to(LeaseValidityBinding(lambda: True))
+    assert "synthetic.jwt.token" not in repr(binding)
+    with pytest.raises(AttributeError):
+        binding._is_valid = lambda: False  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        handoff._lease_binding = LeaseValidityBinding(lambda: True)  # type: ignore[misc]
 
 
 def test_handoff_deadline_is_capped_by_lease_expiry() -> None:
@@ -115,7 +134,7 @@ def test_clock_failure_invalidates_handoff_and_redacts_clock_error() -> None:
 
     handoff = IssuedSyntheticJwt(
         "synthetic.jwt.token",
-        lease_is_valid=lambda: True,
+        lease_binding=LeaseValidityBinding(lambda: True),
         lease_expires_at=200.0,
         ttl_seconds=30.0,
         monotonic_clock=FailingClock(),
@@ -148,7 +167,7 @@ def test_invalid_clock_result_invalidates_handoff(
 
     handoff = IssuedSyntheticJwt(
         "synthetic.jwt.token",
-        lease_is_valid=lambda: True,
+        lease_binding=LeaseValidityBinding(lambda: True),
         lease_expires_at=200.0,
         ttl_seconds=30.0,
         monotonic_clock=InvalidResultClock(),  # type: ignore[arg-type]
@@ -185,7 +204,7 @@ def test_lease_callback_failure_fails_closed_without_leaking_details() -> None:
 
     handoff = IssuedSyntheticJwt(
         "synthetic.jwt.token",
-        lease_is_valid=failed_check,
+        lease_binding=LeaseValidityBinding(failed_check),
         lease_expires_at=200.0,
         ttl_seconds=10.0,
         monotonic_clock=FakeClock(),
@@ -231,7 +250,7 @@ def test_invalid_handoff_inputs_are_rejected(
     with pytest.raises((TypeError, ValueError)):
         IssuedSyntheticJwt(
             token,
-            lease_is_valid=lambda: True,
+            lease_binding=LeaseValidityBinding(lambda: True),
             lease_expires_at=lease_deadline,
             ttl_seconds=ttl_seconds,
             monotonic_clock=FakeClock(),

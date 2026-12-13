@@ -26,6 +26,40 @@ class JwtTestVariant(StrEnum):
     WRONG_AUDIENCE = "wrong_audience"
 
 
+class LeaseValidityBinding:
+    """Opaque validity capability tied to one resolved credential lease.
+
+    The credential provider creates one binding per lease and supplies it only
+    to its trusted issuance hook. This module deliberately knows nothing about
+    the credential model itself.
+    """
+
+    __slots__ = ("_is_valid", "_sealed")
+
+    def __init__(self, is_valid: Callable[[], bool]) -> None:
+        if not callable(is_valid):
+            raise TypeError("lease validity callback must be callable")
+        object.__setattr__(self, "_is_valid", is_valid)
+        object.__setattr__(self, "_sealed", True)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if getattr(self, "_sealed", False):
+            raise AttributeError("lease validity binding is immutable")
+        object.__setattr__(self, name, value)
+
+    def is_valid(self) -> bool:
+        try:
+            return self._is_valid() is True
+        except Exception:
+            return False
+
+    def __repr__(self) -> str:
+        return "LeaseValidityBinding(<redacted>)"
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        raise TypeError("lease validity binding cannot be serialized")
+
+
 class IssuedSyntheticJwt:
     """Redacted, one-time handoff for an issued JWT tied to a live lease.
 
@@ -38,7 +72,7 @@ class IssuedSyntheticJwt:
 
     __slots__ = (
         "_token",
-        "_lease_is_valid",
+        "_lease_binding",
         "_clock",
         "_expires_at",
         "_consumed",
@@ -49,7 +83,7 @@ class IssuedSyntheticJwt:
         self,
         token: str,
         *,
-        lease_is_valid: Callable[[], bool],
+        lease_binding: LeaseValidityBinding,
         lease_expires_at: float,
         ttl_seconds: float,
         monotonic_clock: Callable[[], float] = time.monotonic,
@@ -57,8 +91,8 @@ class IssuedSyntheticJwt:
         """Create a short-lived handoff; intended for trusted issuer code."""
         if not isinstance(token, str) or not token:
             raise ValueError("issued synthetic JWT must not be empty")
-        if not callable(lease_is_valid) or not callable(monotonic_clock):
-            raise TypeError("lease validity and clock must be callable")
+        if not isinstance(lease_binding, LeaseValidityBinding) or not callable(monotonic_clock):
+            raise TypeError("lease binding and clock are invalid")
         if (
             isinstance(ttl_seconds, bool)
             or not isinstance(ttl_seconds, (int, float))
@@ -78,13 +112,17 @@ class IssuedSyntheticJwt:
             raise ValueError("monotonic clock must return a finite timestamp")
         if lease_expires_at <= now:
             raise ValueError("credential lease is expired")
-
         self._token: str | None = token
-        self._lease_is_valid = lease_is_valid
+        self._lease_binding = lease_binding
         self._clock = monotonic_clock
         self._expires_at = min(float(now) + float(ttl_seconds), float(lease_expires_at))
         self._consumed = False
         self._lock = threading.Lock()
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "_lease_binding" and hasattr(self, "_lease_binding"):
+            raise AttributeError("synthetic JWT lease binding is immutable")
+        object.__setattr__(self, name, value)
 
     @property
     def expires_at(self) -> float:
@@ -111,18 +149,17 @@ class IssuedSyntheticJwt:
                 self._invalidate()
                 raise RuntimeError("synthetic JWT handoff has expired")
 
-            try:
-                lease_valid = self._lease_is_valid()
-            except Exception:
-                self._invalidate()
-                raise RuntimeError("synthetic JWT lease is unavailable") from None
-            if lease_valid is not True:
+            if not self._lease_binding.is_valid():
                 self._invalidate()
                 raise RuntimeError("synthetic JWT lease is unavailable")
 
             token = self._token
             self._invalidate()
             return token
+
+    def _is_bound_to(self, lease_binding: LeaseValidityBinding) -> bool:
+        """Internal identity check used by CredentialProvider."""
+        return self._lease_binding is lease_binding
 
     def _invalidate(self) -> None:
         self._token = None

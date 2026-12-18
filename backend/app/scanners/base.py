@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import unicodedata
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, final
 from urllib.parse import urlsplit
 
@@ -13,10 +16,12 @@ import httpx
 from pydantic import AnyHttpUrl, ValidationError
 
 from app.core.request_limits import AssessmentRequestLimiter
+from app.core.sensitive_diagnostics import discard_exception_details
 from app.domain.finding import Finding
 from app.scanners.exceptions import (
     FindingValidationError,
     ScannerConfigurationError,
+    ScannerExecutionError,
     ScannerTransportError,
     ScopeViolationError,
 )
@@ -24,6 +29,102 @@ from app.schemas.scan import ScanOptions, ScanScope, ScanTarget
 
 
 RESPONSE_BODY_COMPLETE_EXTENSION = "vulngraph.response_body_complete"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _AuthenticatedRequestCapability:
+    """Immutable authority registered to one scanner for one exact request."""
+
+    owner_reference: weakref.ReferenceType[BaseScanner]
+    assessment_id: object
+    origin: object
+    operation_id: str
+    method: str
+    url: str
+    params: tuple[tuple[str, object], ...]
+    lease_binding: object
+    max_response_bytes: int
+
+    def __repr__(self) -> str:
+        return "_AuthenticatedRequestCapability(<redacted>)"
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        raise TypeError("authenticated request capability cannot be serialized")
+
+
+class _AuthenticatedScannerState:
+    __slots__ = ("claimed", "send_claimed", "capability", "lease_binding", "lock")
+
+    def __init__(self) -> None:
+        self.claimed = False
+        self.send_claimed = False
+        self.capability: _AuthenticatedRequestCapability | None = None
+        self.lease_binding: object | None = None
+        self.lock = threading.Lock()
+
+
+_AUTHENTICATED_STATES_LOCK = threading.Lock()
+_AUTHENTICATED_STATES: weakref.WeakKeyDictionary[Any, _AuthenticatedScannerState] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _authenticated_state(scanner: BaseScanner) -> _AuthenticatedScannerState:
+    with _AUTHENTICATED_STATES_LOCK:
+        state = _AUTHENTICATED_STATES.get(scanner)
+    if state is None:
+        raise ScannerConfigurationError("authenticated scanner state is unavailable")
+    return state
+
+
+def _invalidate_handoff_after(method):
+    """Ensure even direct internal dispatch calls invalidate their handoff."""
+    async def wrapped(self, capability, handoff, **kwargs):
+        from app.core.jwt_contracts import IssuedSyntheticJwt
+
+        handoff_slot = [handoff]
+        handoff = None
+        try:
+            return await method(self, capability, handoff_slot, **kwargs)
+        finally:
+            candidate = handoff_slot[0] if handoff_slot else None
+            if isinstance(candidate, IssuedSyntheticJwt):
+                candidate.invalidate()
+            candidate = None
+            handoff_slot.clear()
+            handoff_slot = None
+            handoff = None
+            try:
+                state = _authenticated_state(self)
+                with state.lock:
+                    owns_capability = state.capability is capability
+                    if owns_capability:
+                        state.capability = None
+                        state.lease_binding = None
+            except ScannerConfigurationError:
+                owns_capability = False
+            if owns_capability:
+                _invalidate_authenticated_capability(capability)
+            capability = None
+
+    return wrapped
+
+
+def _invalidate_authenticated_capability(capability: object) -> None:
+    if not isinstance(capability, _AuthenticatedRequestCapability):
+        return
+    for name, value in (
+        ("owner_reference", None),
+        ("assessment_id", None),
+        ("origin", None),
+        ("operation_id", ""),
+        ("method", ""),
+        ("url", ""),
+        ("params", ()),
+        ("lease_binding", None),
+        ("max_response_bytes", 0),
+    ):
+        object.__setattr__(capability, name, value)
 
 
 class BaseScanner(ABC):
@@ -42,6 +143,15 @@ class BaseScanner(ABC):
         {
             "scan",
             "request",
+            "_request",
+            "_prepare_request",
+            "_send_request",
+            "_authenticated_request",
+            "_authenticated_request_once",
+            "_create_authenticated_capability",
+            "_claim_authenticated_attempt",
+            "_bind_authenticated_lease",
+            "_clear_authenticated_attempt_resources",
             "connect",
             "close",
             "__aenter__",
@@ -79,6 +189,34 @@ class BaseScanner(ABC):
         self.limiter = limiter
         self._client: httpx.AsyncClient | None = None
         self._validate_target_scope_compatibility()
+        with _AUTHENTICATED_STATES_LOCK:
+            _AUTHENTICATED_STATES[self] = _AuthenticatedScannerState()
+
+    @final
+    def _claim_authenticated_attempt(self) -> None:
+        """Atomically consume this scanner's one authenticated attempt."""
+        state = _authenticated_state(self)
+        with state.lock:
+            if state.claimed:
+                raise ScannerExecutionError("authenticated operation is unavailable")
+            state.claimed = True
+
+    @final
+    def _bind_authenticated_lease(self, lease_binding: object) -> None:
+        """Register the provider-owned lease binding for this scanner attempt."""
+        state = _authenticated_state(self)
+        with state.lock:
+            if not state.claimed or state.lease_binding is not None:
+                raise ScannerConfigurationError("authenticated lease is unavailable")
+            state.lease_binding = lease_binding
+
+    @final
+    def _clear_authenticated_attempt_resources(self) -> None:
+        """Drop one-shot capability and lease references without resetting guards."""
+        state = _authenticated_state(self)
+        with state.lock:
+            state.capability = None
+            state.lease_binding = None
 
     async def connect(self) -> None:
         """Create the shared async HTTP client with safe transport defaults."""
@@ -173,6 +311,44 @@ class BaseScanner(ABC):
         bytes before the response is returned. Incomplete bodies are returned
         with an extension marker and an empty content buffer.
         """
+        return await self._request(
+            method, url, params=params, headers=headers, content=content, json=json,
+            max_response_bytes=max_response_bytes,
+        )
+
+    async def _request(
+        self,
+        method: str,
+        url: str | httpx.URL,
+        *,
+        params: Mapping[str, object] | Sequence[tuple[str, object]] | None = None,
+        headers: Mapping[str, str] | None = None,
+        content: bytes | str | None = None,
+        json: object | None = None,
+        max_response_bytes: int | None = None,
+    ) -> httpx.Response:
+        outbound_request, normalized_max_bytes = self._prepare_request(
+            method, url, params=params, headers=headers, content=content, json=json,
+            max_response_bytes=max_response_bytes,
+        )
+        try:
+            async with self.limiter.request_permit():
+                return await self._send_request(outbound_request, normalized_max_bytes)
+        except httpx.RequestError as exc:
+            raise ScannerTransportError("HTTP transport request failed") from exc
+
+    def _prepare_request(
+        self,
+        method: str,
+        url: str | httpx.URL,
+        *,
+        params: Mapping[str, object] | Sequence[tuple[str, object]] | None = None,
+        headers: Mapping[str, str] | None = None,
+        content: bytes | str | None = None,
+        json: object | None = None,
+        max_response_bytes: int | None = None,
+    ) -> tuple[httpx.Request, int | None]:
+        """Validate and build one request before any limiter wait or credential use."""
         request_url, _request_path, normalized_method = self._validate_request_scope(method, url)
         if self._client is None or self._client.is_closed:
             raise ScannerConfigurationError("scanner must be connected before making requests")
@@ -220,20 +396,184 @@ class BaseScanner(ABC):
         )
         if actual_url != outbound_request.url or actual_method != outbound_request.method:
             raise ScopeViolationError("constructed request destination changed during validation")
+        return outbound_request, max_response_bytes
+
+    async def _send_request(
+        self, outbound_request: httpx.Request, max_response_bytes: int | None
+    ) -> httpx.Response:
+        if self._client is None or self._client.is_closed:
+            raise ScannerConfigurationError("scanner must be connected before making requests")
+        if max_response_bytes is not None:
+            return await self._send_bounded_response(outbound_request, max_response_bytes)
+        return await self._client.send(
+            outbound_request, auth=None, follow_redirects=False
+        )
+
+    def _create_authenticated_capability(
+        self, *, assessment_id: object, origin: object, operation_id: str,
+        method: str, url: str,
+        params: Mapping[str, object] | Sequence[tuple[str, object]] | None = None,
+        lease_binding: object,
+        max_response_bytes: int,
+    ) -> _AuthenticatedRequestCapability:
+        """Create a scanner-bound capability for one exact request."""
+        state = _authenticated_state(self)
+        eligible_ids = getattr(self, "_eligible_operation_ids", frozenset())
+        if operation_id not in eligible_ids or assessment_id != getattr(self, "assessment_id", None):
+            raise ScannerConfigurationError("authenticated request capability is invalid")
+        operations = getattr(self, "_operations_by_id", {})
+        operation = operations.get(operation_id)
+        if (
+            operation is None
+            or operation.method != method
+            or method not in {"GET", "HEAD"}
+            or not operation.probe_approved
+            or not operation.read_only
+        ):
+            raise ScannerConfigurationError("authenticated request capability is invalid")
+        from app.scanners.rest.scanner import _baseline_query_params, _render_path_template
+
+        expected_url = f"{str(self.target.base_url).rstrip('/')}/{_render_path_template(operation)}"
+        if url != expected_url:
+            raise ScannerConfigurationError("authenticated request capability is invalid")
+        if _freeze_request_params(params) != _freeze_request_params(
+            _baseline_query_params(operation) or None
+        ):
+            raise ScannerConfigurationError("authenticated request capability is invalid")
+        if origin != _canonical_scanner_origin(self.target.base_url):
+            raise ScannerConfigurationError("authenticated request capability is invalid")
+        if type(max_response_bytes) is not int or max_response_bytes <= 0:
+            raise ScannerConfigurationError("authenticated response limit is invalid")
+        with state.lock:
+            if not state.claimed or state.lease_binding is not lease_binding:
+                raise ScannerConfigurationError("authenticated lease is unavailable")
+        capability = _AuthenticatedRequestCapability(
+            owner_reference=weakref.ref(self),
+            assessment_id=assessment_id,
+            origin=origin,
+            operation_id=operation_id,
+            method=method,
+            url=url,
+            params=_freeze_request_params(params),
+            lease_binding=lease_binding,
+            max_response_bytes=max_response_bytes,
+        )
+        with state.lock:
+            if not state.claimed or state.capability is not None:
+                raise ScannerConfigurationError("authenticated request capability is unavailable")
+            state.capability = capability
+        return capability
+
+    async def _authenticated_request(
+        self,
+        capability: _AuthenticatedRequestCapability,
+        handoff: object,
+        *,
+        assessment_id: object,
+        origin: object,
+        operation_id: str,
+        method: str,
+        url: str,
+        params: Mapping[str, object] | Sequence[tuple[str, object]] | None = None,
+    ) -> httpx.Response:
+        """Send once using a capability and one-use credential handoff."""
+        from app.core.jwt_contracts import IssuedSyntheticJwt
+        try:
+            return await self._authenticated_request_once(
+                capability, handoff, assessment_id=assessment_id, origin=origin,
+                operation_id=operation_id, method=method, url=url, params=params,
+            )
+        finally:
+            if isinstance(handoff, IssuedSyntheticJwt):
+                handoff.invalidate()
+            handoff = None
+
+    @_invalidate_handoff_after
+    async def _authenticated_request_once(
+        self,
+        capability: _AuthenticatedRequestCapability,
+        handoff: object,
+        *,
+        assessment_id: object,
+        origin: object,
+        operation_id: str,
+        method: str,
+        url: str,
+        params: Mapping[str, object] | Sequence[tuple[str, object]] | None = None,
+    ) -> httpx.Response:
+        """Internal implementation; the capability still gates every dispatch."""
+        from app.core.jwt_contracts import IssuedSyntheticJwt
+        state = _authenticated_state(self)
+        if (
+            not isinstance(capability, _AuthenticatedRequestCapability)
+            or not callable(capability.owner_reference)
+            or capability.owner_reference() is not self
+            or capability.assessment_id != assessment_id
+            or capability.origin != origin
+            or capability.operation_id != operation_id
+            or capability.method != method
+            or capability.url != url
+            or capability.params != _freeze_request_params(params)
+        ):
+            raise ScannerConfigurationError("authenticated request capability is invalid")
+        if (
+            not isinstance(handoff, list)
+            or len(handoff) != 1
+            or not isinstance(handoff[0], IssuedSyntheticJwt)
+            or not handoff[0]._is_bound_to(capability.lease_binding)  # type: ignore[arg-type]
+        ):
+            raise ScannerConfigurationError("authenticated request credential is unavailable")
+        with state.lock:
+            if (
+                not state.claimed
+                or state.capability is not capability
+                or state.send_claimed
+            ):
+                raise ScannerConfigurationError("authenticated request capability is unavailable")
+            state.send_claimed = True
+
+        outbound_request, normalized_max_bytes = self._prepare_request(
+            method, url, params=params,
+            max_response_bytes=capability.max_response_bytes,
+        )
+        rendered_request_path = str(outbound_request.url).partition("?")[0]
+        if outbound_request.method != capability.method or rendered_request_path != capability.url:
+            raise ScannerConfigurationError("authenticated request capability is invalid")
+
+        dispatch_failure: ScannerTransportError | None = None
+        response: httpx.Response | None = None
         try:
             async with self.limiter.request_permit():
-                if max_response_bytes is not None:
-                    return await self._send_bounded_response(
-                        outbound_request,
-                        max_response_bytes,
-                    )
-                return await self._client.send(
-                    outbound_request,
-                    auth=None,
-                    follow_redirects=False,
-                )
-        except httpx.RequestError as exc:
-            raise ScannerTransportError("HTTP transport request failed") from exc
+                with state.lock:
+                    if not state.claimed or state.capability is not capability or not state.send_claimed:
+                        raise ScannerConfigurationError("authenticated request capability is unavailable")
+                if not callable(getattr(capability.lease_binding, "is_valid", None)) or not capability.lease_binding.is_valid():
+                    raise ScannerConfigurationError("credential lease is unavailable")
+
+                # Build the bearer header only after permit acquisition and
+                # immediate lease/capability revalidation.
+                token = handoff[0].consume()
+                handoff.clear()
+                outbound_request.headers["Authorization"] = f"Bearer {token}"
+                token = ""
+                try:
+                    response = await self._send_request(outbound_request, normalized_max_bytes)
+                except asyncio.CancelledError as exc:
+                    _sanitize_exception_tree(exc, outbound_request)
+                    raise
+                except Exception as exc:
+                    _sanitize_exception_tree(exc, outbound_request)
+                    dispatch_failure = ScannerTransportError("HTTP transport request failed")
+                finally:
+                    outbound_request.headers.pop("authorization", None)
+        except BaseException:
+            outbound_request.headers.pop("authorization", None)
+            raise
+        if dispatch_failure is not None:
+            raise dispatch_failure
+        if response is None:
+            raise ScannerTransportError("HTTP transport request failed")
+        return response
 
     async def _send_bounded_response(
         self,
@@ -290,14 +630,29 @@ class BaseScanner(ABC):
             primary_error = exc
             raise
         finally:
+            cleanup_failure: BaseException | None = None
             try:
                 await _close_response_shielded(streamed)
             except BaseException as cleanup_error:
+                cleanup_failure = cleanup_error
+            if cleanup_failure is not None:
+                _discard_httpx_response(streamed)
+                cleanup_was_cancelled = isinstance(cleanup_failure, asyncio.CancelledError)
+                discard_exception_details(cleanup_failure)
+                cleanup_failure = None
+                streamed = None
+                if "body" in locals():
+                    body.clear()
+                if cleanup_was_cancelled:
+                    if primary_error is not None:
+                        discard_exception_details(primary_error)
+                        primary_error = None
+                    raise asyncio.CancelledError(
+                        "HTTP response cleanup was cancelled"
+                    ) from None
                 if primary_error is None:
-                    raise
-                primary_error.add_note(
-                    f"HTTP response cleanup also failed ({type(cleanup_error).__name__})."
-                )
+                    raise ScannerTransportError("HTTP response cleanup failed")
+                primary_error.add_note("HTTP response cleanup also failed.")
 
     def _validate_request_scope(
         self,
@@ -401,11 +756,21 @@ async def _close_response_shielded(response: httpx.Response) -> None:
     cleanup_task = asyncio.create_task(response.aclose())
     try:
         await asyncio.shield(cleanup_task)
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancellation:
+        # Keep the close running through repeated cancellation requests, while
+        # retaining the original cancellation as the visible outcome.
+        while not cleanup_task.done():
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
         try:
-            await asyncio.shield(cleanup_task)
+            cleanup_task.exception()
         except BaseException:
             pass
+        discard_exception_details(cancellation)
         raise
 
 
@@ -504,6 +869,41 @@ def _validate_request_headers(headers: Mapping[str, str] | None) -> None:
         raise ScopeViolationError(
             f"routing-sensitive or unsupported request header: {invalid[0]}"
         )
+
+
+def _freeze_request_params(
+    params: Mapping[str, object] | Sequence[tuple[str, object]] | None,
+) -> tuple[tuple[str, object], ...]:
+    if params is None:
+        return ()
+    if isinstance(params, Mapping):
+        return tuple((str(key), value) for key, value in params.items())
+    return tuple((str(key), value) for key, value in params)
+
+
+def _sanitize_exception_tree(error: BaseException, request: httpx.Request) -> None:
+    """Detach diagnostic exceptions from the credential-bearing request."""
+    request.headers.pop("authorization", None)
+    request.extensions.clear()
+    discard_exception_details(error)
+
+
+def _discard_httpx_response(response: httpx.Response) -> None:
+    """Drop response body, metadata, request, and stream references."""
+    request = getattr(response, "_request", None)
+    if isinstance(request, httpx.Request):
+        request.headers.pop("authorization", None)
+        request.extensions.clear()
+    response._content = b""
+    response.extensions.clear()
+    response.headers.clear()
+    response._request = None
+    response._stream = httpx.ByteStream(b"")
+
+
+def _canonical_scanner_origin(url: AnyHttpUrl) -> tuple[str, str, int]:
+    scheme = str(url.scheme).lower()
+    return scheme, str(url.host).lower().rstrip("."), url.port or (443 if scheme == "https" else 80)
 
 
 def _normalize_path(path: str) -> str:

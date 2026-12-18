@@ -390,7 +390,7 @@ def test_release_waits_for_in_progress_issuance_then_invalidates_handoff() -> No
         handoff = issue_future.result(timeout=2)
         release_future.result(timeout=2)
 
-    with pytest.raises(RuntimeError, match="lease is unavailable"):
+    with pytest.raises(RuntimeError, match="unavailable"):
         handoff.consume()
 
 

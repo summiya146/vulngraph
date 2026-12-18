@@ -143,25 +143,30 @@ class IssuedSyntheticJwt:
                 if not math.isfinite(now):
                     raise ValueError("invalid monotonic timestamp")
             except Exception:
-                self._invalidate()
+                self._invalidate_locked()
                 raise RuntimeError("synthetic JWT handoff is unavailable") from None
             if now >= self._expires_at:
-                self._invalidate()
+                self._invalidate_locked()
                 raise RuntimeError("synthetic JWT handoff has expired")
 
             if not self._lease_binding.is_valid():
-                self._invalidate()
+                self._invalidate_locked()
                 raise RuntimeError("synthetic JWT lease is unavailable")
 
             token = self._token
-            self._invalidate()
+            self._invalidate_locked()
             return token
 
     def _is_bound_to(self, lease_binding: LeaseValidityBinding) -> bool:
         """Internal identity check used by CredentialProvider."""
         return self._lease_binding is lease_binding
 
-    def _invalidate(self) -> None:
+    def invalidate(self) -> None:
+        """Make this handoff permanently unusable and drop its token reference."""
+        with self._lock:
+            self._invalidate_locked()
+
+    def _invalidate_locked(self) -> None:
         self._token = None
         self._consumed = True
 

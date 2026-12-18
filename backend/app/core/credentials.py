@@ -20,6 +20,7 @@ from typing import Callable, Sequence
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, TypeAdapter, field_validator
 
 from app.core.jwt_contracts import IssuedSyntheticJwt, JwtTestVariant, LeaseValidityBinding
+from app.core.sensitive_diagnostics import discard_exception_details
 from app.scanners.exceptions import ScannerConfigurationError
 
 
@@ -299,6 +300,7 @@ class CredentialLease(BaseModel):
     _issuance_lock: threading.RLock = PrivateAttr(default_factory=threading.RLock)
     _issuance_attempted: bool = PrivateAttr(default=False)
     _jwt_handoff_binding: LeaseValidityBinding | None = PrivateAttr(default=None)
+    _jwt_handoffs: list[IssuedSyntheticJwt] = PrivateAttr(default_factory=list)
 
     def is_valid(self) -> bool:
         """Return whether this in-process lease remains usable."""
@@ -412,6 +414,7 @@ class CredentialProvider(ABC):
             now=now,
         )
 
+        resolve_failure: Exception | None = None
         try:
             provider_lease = self._resolve_lease(reference, registration, authorization)
             if not isinstance(provider_lease, CredentialLease):
@@ -430,9 +433,13 @@ class CredentialProvider(ABC):
                 or not math.isfinite(monotonic_now)
             ):
                 raise ValueError("invalid monotonic clock")
-        except Exception:
-            # Provider errors may accidentally include secret-bearing details.
-            raise ScannerConfigurationError("credential provider could not resolve the reference") from None
+        except Exception as exc:
+            resolve_failure = exc
+        if resolve_failure is not None:
+            # Provider errors may include credentials in diagnostics and frames.
+            discard_exception_details(resolve_failure)
+            resolve_failure = None
+            raise ScannerConfigurationError("credential provider could not resolve the reference")
 
         profile = lease.synthetic_profile
         if (
@@ -558,12 +565,17 @@ class CredentialProvider(ABC):
                 raise ScannerConfigurationError("synthetic JWT issuance attempt is unavailable")
             self._validate_lease_bindings(lease)
 
+            authorization_failure: Exception | None = None
             try:
                 registration, authorization = self._load_lease_authorization_context(lease)
             except ScannerConfigurationError:
                 raise
-            except Exception:
-                raise ScannerConfigurationError("synthetic JWT authorization is unavailable") from None
+            except Exception as exc:
+                authorization_failure = exc
+            if authorization_failure is not None:
+                discard_exception_details(authorization_failure)
+                authorization_failure = None
+                raise ScannerConfigurationError("synthetic JWT authorization is unavailable")
 
             if not lease.is_valid() or lease.expires_at <= self._now_utc():
                 raise ScannerConfigurationError("credential lease is unavailable")
@@ -571,10 +583,15 @@ class CredentialProvider(ABC):
             # Consume the single attempt before trusted provider code runs. A
             # failing hook cannot be retried using the same lease.
             object.__setattr__(lease, "_issuance_attempted", True)
+            issue_failure: Exception | None = None
             try:
                 handoff = self._issue_synthetic_jwt(lease, variant, registration, authorization)
-            except Exception:
-                raise ScannerConfigurationError("synthetic JWT issuance failed") from None
+            except Exception as exc:
+                issue_failure = exc
+            if issue_failure is not None:
+                discard_exception_details(issue_failure)
+                issue_failure = None
+                raise ScannerConfigurationError("synthetic JWT issuance failed")
             if not isinstance(handoff, IssuedSyntheticJwt):
                 raise ScannerConfigurationError("synthetic JWT issuance returned an invalid handoff")
             binding = lease._jwt_handoff_binding
@@ -586,8 +603,9 @@ class CredentialProvider(ABC):
                 or handoff.expires_at > deadline
                 or not lease.is_valid()
             ):
-                handoff._invalidate()
+                handoff.invalidate()
                 raise ScannerConfigurationError("synthetic JWT handoff is not bound to this lease")
+            lease._jwt_handoffs.append(handoff)
             return handoff
 
     def _load_current_authorization(
@@ -599,6 +617,7 @@ class CredentialProvider(ABC):
         registration: TrustedFixtureRegistration,
         now: datetime,
     ) -> AssessmentCredentialAuthorization:
+        authorization_load_failure: Exception | None = None
         try:
             candidates = self._authorization_store.load_current_authorizations(
                 assessment_id=assessment_id,
@@ -606,8 +625,12 @@ class CredentialProvider(ABC):
                 purpose=purpose,
             )
             records = tuple(AssessmentCredentialAuthorization.model_validate(item) for item in candidates)
-        except Exception:
-            raise ScannerConfigurationError("current assessment authorization is unavailable") from None
+        except Exception as exc:
+            authorization_load_failure = exc
+        if authorization_load_failure is not None:
+            discard_exception_details(authorization_load_failure)
+            authorization_load_failure = None
+            raise ScannerConfigurationError("current assessment authorization is unavailable")
 
         matching = tuple(
             item for item in records
@@ -645,15 +668,31 @@ class CredentialProvider(ABC):
         lease becomes invalid before provider-specific cleanup begins.
         """
 
+        if (
+            not isinstance(lease, CredentialLease)
+            or lease._provider_identity is None
+            or lease._provider_identity() is not self
+        ):
+            raise ScannerConfigurationError("credential lease is unavailable")
+
         with lease._issuance_lock:
             with lease._lifecycle_lock:
                 if lease._released:
                     return
                 object.__setattr__(lease, "_released", True)
+            handoffs = tuple(lease._jwt_handoffs)
+            lease._jwt_handoffs.clear()
+            for handoff in handoffs:
+                handoff.invalidate()
+        release_failure: Exception | None = None
         try:
             self._release(lease)
-        except Exception:
-            raise ScannerConfigurationError("credential provider could not release the lease") from None
+        except Exception as exc:
+            release_failure = exc
+        if release_failure is not None:
+            discard_exception_details(release_failure)
+            release_failure = None
+            raise ScannerConfigurationError("credential provider could not release the lease")
 
     @abstractmethod
     def _release(self, lease: CredentialLease) -> None:

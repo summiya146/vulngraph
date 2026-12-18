@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from hashlib import sha256
 from uuid import UUID
@@ -9,7 +10,15 @@ from uuid import UUID
 import httpx
 from pydantic import ValidationError
 
+from app.core.credentials import (
+    CredentialLease,
+    CredentialProvider,
+    CredentialPurpose,
+    CredentialReference,
+)
+from app.core.jwt_contracts import IssuedSyntheticJwt, JwtTestVariant
 from app.core.request_limits import AssessmentRequestLimiter
+from app.core.sensitive_diagnostics import discard_exception_details
 from app.domain.finding import Finding, Protocol
 from app.scanners.base import BaseScanner, RESPONSE_BODY_COMPLETE_EXTENSION
 from app.scanners.exceptions import (
@@ -43,6 +52,7 @@ from app.schemas.scan import ScanOptions, ScanScope, ScanTarget
 
 
 MAX_SQL_INJECTION_RESPONSE_BODY_BYTES = 64 * 1024
+MAX_AUTHENTICATED_RESPONSE_BODY_BYTES = 64 * 1024
 _TRUE_CONDITION_SUFFIX = "' AND '1'='1"
 _FALSE_CONDITION_SUFFIX = "' AND '1'='2"
 
@@ -68,6 +78,8 @@ class RestScanner(BaseScanner):
         limiter: AssessmentRequestLimiter,
         assessment_id: UUID,
         operation_inventory: RestOperationInventory,
+        credential_provider: CredentialProvider | None = None,
+        credential_reference: CredentialReference | None = None,
     ) -> None:
         if not isinstance(target, ScanTarget):
             raise ScannerConfigurationError("target must be a validated ScanTarget")
@@ -96,6 +108,30 @@ class RestScanner(BaseScanner):
             raise ScannerConfigurationError("operation_inventory failed validation") from exc
         if not isinstance(assessment_id, UUID):
             raise ScannerConfigurationError("assessment_id must be a UUID")
+        auth_reference_id = target.authentication_reference
+        if auth_reference_id is not None:
+            if not isinstance(credential_provider, CredentialProvider) or not isinstance(
+                credential_reference, CredentialReference
+            ):
+                raise ScannerConfigurationError(
+                    "authenticated scans require a trusted credential provider and validated reference"
+                )
+            try:
+                credential_reference = CredentialReference.model_validate(
+                    credential_reference.model_dump(mode="python")
+                )
+            except ValidationError as exc:
+                raise ScannerConfigurationError(
+                    "credential reference failed validation"
+                ) from exc
+            if credential_reference.reference_id != auth_reference_id:
+                raise ScannerConfigurationError(
+                    "credential reference does not match the target authentication reference"
+                )
+        elif credential_provider is not None or credential_reference is not None:
+            raise ScannerConfigurationError(
+                "credential provider and reference require a target authentication reference"
+            )
 
         enabled_ids = options.enabled_check_ids
         if not enabled_ids:
@@ -116,6 +152,8 @@ class RestScanner(BaseScanner):
             self.check_registry[check_id]() for check_id in self._selected_check_ids
         )
         self.assessment_id = assessment_id
+        self._credential_provider = credential_provider
+        self._credential_reference = credential_reference
         self.operation_inventory = operation_inventory
         self._sql_probe_plans = _create_sql_probe_plans(operation_inventory)
         self._operations_by_id = {
@@ -150,6 +188,174 @@ class RestScanner(BaseScanner):
     def selected_check_ids(self) -> tuple[str, ...]:
         """Selected REST check IDs in their stable execution order."""
         return self._selected_check_ids
+
+    async def _perform_authenticated_operation(self, operation_id: str) -> int:
+        """Perform at most one explicitly requested synthetic authenticated attempt.
+
+        This integration seam is deliberately not called by ``_scan`` or any
+        registered check. Its lifetime guard is consumed before the first await.
+        """
+        self._claim_authenticated_attempt()
+
+        operation = next(
+            (
+                item
+                for item in (self._eligible_operation_inventory.operations
+                             if self._eligible_operation_inventory is not None else ())
+                if item.operation_id == operation_id
+            ),
+            None,
+        )
+        if operation is None or operation.method not in {"GET", "HEAD"}:
+            raise ScannerConfigurationError("authenticated operation is not eligible")
+        if (
+            self._credential_provider is None
+            or self._credential_reference is None
+            or self.target.authentication_reference is None
+            or self._credential_reference.reference_id != self.target.authentication_reference
+        ):
+            raise ScannerConfigurationError("authenticated credential configuration is unavailable")
+
+        path = _render_path_template(operation)
+        url = f"{str(self.target.base_url).rstrip('/')}/{path}"
+        query = _baseline_query_params(operation) or None
+        # Validate the exact request before acquiring a credential lease.
+        self._validate_request_scope(operation.method, url)
+        origin = _canonical_origin(self.target.base_url)
+        provider = self._credential_provider
+        lease: CredentialLease | None = None
+        handoff: IssuedSyntheticJwt | None = None
+        capability = None
+        response: httpx.Response | None = None
+        primary_error: BaseException | None = None
+        try:
+            resolve_failure: Exception | None = None
+            try:
+                resolved_lease = provider.resolve(
+                    self._credential_reference,
+                    assessment_id=str(self.assessment_id),
+                    target_origin=f"{origin[0]}://{origin[1]}:{origin[2]}",
+                    purpose=CredentialPurpose.JWT_TEST_SIGNING,
+                )
+            except Exception as exc:
+                resolve_failure = exc
+            if resolve_failure is not None:
+                discard_exception_details(resolve_failure)
+                resolve_failure = None
+                raise ScannerConfigurationError("credential provider could not resolve the reference")
+            if (
+                not isinstance(resolved_lease, CredentialLease)
+                or resolved_lease._provider_identity is None
+                or resolved_lease._provider_identity() is not provider
+            ):
+                raise ScannerConfigurationError("credential lease ownership is invalid")
+            # Ownership starts only after provider identity is verified.
+            lease = resolved_lease
+            if (
+                lease.reference_id != self._credential_reference.reference_id
+                or lease.assessment_id != str(self.assessment_id)
+                or _canonical_origin(lease.target_origin) != origin
+                or lease.purpose is not CredentialPurpose.JWT_TEST_SIGNING
+                or not lease.synthetic_profile.is_synthetic
+            ):
+                raise ScannerConfigurationError("credential lease bindings are invalid")
+            binding = lease._jwt_handoff_binding
+            if binding is None:
+                raise ScannerConfigurationError("authenticated lease is unavailable")
+            self._bind_authenticated_lease(binding)
+            try:
+                handoff = provider.issue_synthetic_jwt(
+                    lease, variant=JwtTestVariant.VALID_CONTROL
+                )
+            except Exception as exc:
+                issue_failure = exc
+            else:
+                issue_failure = None
+            if issue_failure is not None:
+                discard_exception_details(issue_failure)
+                issue_failure = None
+                handoff = None
+                raise ScannerConfigurationError("synthetic JWT handoff is unavailable")
+            deadline = lease._monotonic_deadline
+            if (
+                not lease.is_valid()
+                or binding is None
+                or deadline is None
+                or not isinstance(handoff, IssuedSyntheticJwt)
+                or not handoff._is_bound_to(binding)
+                or handoff.expires_at > deadline
+            ):
+                raise ScannerConfigurationError("authenticated credential handoff is unavailable")
+
+            capability = self._create_authenticated_capability(
+                assessment_id=self.assessment_id,
+                origin=origin,
+                operation_id=operation.operation_id,
+                method=operation.method,
+                url=url,
+                params=query,
+                lease_binding=binding,
+                max_response_bytes=MAX_AUTHENTICATED_RESPONSE_BODY_BYTES,
+            )
+            response = await self._authenticated_request(
+                capability,
+                handoff,
+                assessment_id=self.assessment_id,
+                origin=origin,
+                operation_id=operation.operation_id,
+                method=operation.method,
+                url=url,
+                params=query,
+            )
+            status_code = response.status_code
+            response_close_failure = False
+            try:
+                await response.aclose()
+            except asyncio.CancelledError as exc:
+                _discard_sensitive_response(response)
+                discard_exception_details(exc)
+                response = None
+                raise
+            except Exception as exc:
+                _discard_sensitive_response(response)
+                discard_exception_details(exc)
+                response = None
+                response_close_failure = True
+            if response_close_failure:
+                raise ScannerExecutionError("authenticated response cleanup failed")
+            response = None
+            return status_code
+        except BaseException as exc:
+            primary_error = exc
+            raise
+        finally:
+            self._clear_authenticated_attempt_resources()
+            if handoff is not None:
+                handoff.invalidate()
+            handoff = None
+            capability = None
+            response = None
+            operation = None
+            path = ""
+            url = ""
+            query = None
+            origin = None
+            binding = None
+            resolved_lease = None
+            if lease is not None:
+                try:
+                    provider.release(lease)
+                except BaseException:
+                    if primary_error is None:
+                        raise ScannerExecutionError(
+                            "credential lease cleanup failed"
+                        ) from None
+                    try:
+                        primary_error.add_note("Credential lease cleanup also failed.")
+                    except Exception:
+                        pass
+            primary_error = None
+            lease = None
 
     async def _scan(self) -> AsyncIterator[object]:
         """Capture one ordinary response per eligible read operation, then classify."""
@@ -415,6 +621,24 @@ class RestScanner(BaseScanner):
                 ) from exc
 
 
+def _discard_sensitive_response(response: httpx.Response) -> None:
+    """Detach bounded response data before a cleanup error can escape."""
+    request = getattr(response, "_request", None)
+    if isinstance(request, httpx.Request):
+        request.headers.pop("authorization", None)
+        request.extensions.clear()
+    try:
+        response._content = b""
+        response.headers.clear()
+        response.extensions.clear()
+        response._request = None
+        response._stream = httpx.ByteStream(b"")
+    except Exception:
+        # The response reference is still dropped by the caller; this helper
+        # does not promise physical memory erasure in Python.
+        pass
+
+
 def _render_path_template(operation: RestOperation) -> str:
     """Render placeholders with their validated benign path baselines."""
     path_values = {
@@ -423,6 +647,14 @@ def _render_path_template(operation: RestOperation) -> str:
         if parameter.location is RestParameterLocation.PATH
     }
     return operation.path_template.format_map(path_values)
+
+
+def _canonical_origin(url: object) -> tuple[str, str, int]:
+    """Return the credential provider's exact origin comparison tuple."""
+    scheme = str(getattr(url, "scheme")).lower()
+    host = str(getattr(url, "host")).lower().rstrip(".")
+    port = getattr(url, "port") or (443 if scheme == "https" else 80)
+    return scheme, host, port
 
 
 def _create_sql_probe_plans(

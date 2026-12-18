@@ -252,8 +252,22 @@ def test_handoff_is_bound_one_use_and_invalidated_by_release() -> None:
     lease_two = resolve(provider)
     handoff_two = provider.issue_synthetic_jwt(lease_two, variant=JwtTestVariant.VALID_CONTROL)
     provider.release(lease_two)
-    with pytest.raises(RuntimeError, match="lease is unavailable"):
+    with pytest.raises(RuntimeError, match="unavailable"):
         handoff_two.consume()
+
+
+def test_provider_cannot_release_another_providers_lease() -> None:
+    first = make_provider()
+    second = make_provider()
+    lease = resolve(first)
+    handoff = first.issue_synthetic_jwt(lease, variant=JwtTestVariant.VALID_CONTROL)
+
+    with pytest.raises(ScannerConfigurationError, match="lease is unavailable"):
+        second.release(lease)
+
+    assert handoff._token is not None
+    first.release(lease)
+    assert handoff._token is None
 
 
 def test_no_token_key_or_reference_material_escapes_presentations() -> None:
